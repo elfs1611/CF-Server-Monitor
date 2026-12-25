@@ -4,6 +4,8 @@ import { generateToken } from '../src/middleware/auth.js';
 import { handleAdminAPI } from '../src/handlers/admin.js';
 import { createAuthenticator } from './passkey-authenticator.js';
 import { createPasskeyTestDb } from './passkey-d1.js';
+import { ensureMfaTables } from '../src/services/mfa.js';
+import { encryptSecret } from '../src/utils/cryptoBox.js';
 
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
 const sqliteAvailable = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 5);
@@ -11,9 +13,29 @@ const sqliteAvailable = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 5);
 test('Passkey registration and authentication enforce WebAuthn security', { skip: !sqliteAvailable }, async t => {
   const db = await createPasskeyTestDb();
   t.after(() => db.close());
-  const env = { DB: db, API_SECRET: 'correct-horse-battery-staple-000000' };
+  const env = {
+    DB: db,
+    API_SECRET: 'correct-horse-battery-staple-000000',
+    ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64')
+  };
   const sys = { jwt_secret: '0123456789abcdef0123456789abcdef', username: 'admin', password: '' };
   const token = await generateToken(env, sys);
+  // 种子已绑定 MFA（full token 过 gate）；Passkey 登录走两步验证，
+  // request 辅助函数用恢复码自动完成第二步，断言语义不变。
+  await ensureMfaTables(db);
+  await db.prepare(
+    'INSERT INTO mfa_credentials (id, secret_enc, last_counter, created_at, updated_at) VALUES (1, ?, -1, 0, 0)'
+  ).bind(await encryptSecret(env, 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP')).run();
+  const recoveryCodes = [...'ABCDEFGH'].map(ch => `AAAA-AAAA-AAA${ch}`);
+  for (const code of recoveryCodes) {
+    const digest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(code.replace(/-/g, ''))
+    );
+    const hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+    await db.prepare(
+      'INSERT INTO mfa_recovery_codes (code_hash, used_at, created_at) VALUES (?, NULL, 0)'
+    ).bind(hash).run();
+  }
   const auth = createAuthenticator();
   const backup = createAuthenticator();
   let requestNumber = 0;
@@ -28,7 +50,22 @@ test('Passkey registration and authentication enforce WebAuthn security', { skip
       body: JSON.stringify({ action, ...fields })
     });
     const response = await handleAdminAPI(request, env, sys);
-    return { status: response.status, body: await response.json(), headers: response.headers };
+    const result = { status: response.status, body: await response.json(), headers: response.headers };
+    if (result.body.mfa_required) {
+      const pending = response.headers.getSetCookie()
+        .find(cookie => cookie.startsWith('cfsm_mfa_pending='));
+      const verify = await handleAdminAPI(new Request(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', Origin: origin,
+          'CF-Connecting-IP': `198.51.100.${++requestNumber}`,
+          Cookie: pending.split(';')[0]
+        },
+        body: JSON.stringify({ action: 'mfa_verify', code: recoveryCodes.shift() })
+      }), env, sys);
+      return { status: verify.status, body: await verify.json(), headers: verify.headers };
+    }
+    return result;
   }
   const denied = result => assert.ok(result.status >= 400 || result.body.error, JSON.stringify(result));
 

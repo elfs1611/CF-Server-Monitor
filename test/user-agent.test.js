@@ -40,6 +40,10 @@ function createSettingsDb({ ua = DEFAULT_USER_AGENT, server = null } = {}) {
         return statement;
       },
       async first() {
+        // 种子已绑定 MFA，让 full token 通过后台 gate。
+        if (/FROM mfa_credentials/.test(text)) {
+          return { id: 1, secret_enc: 'seeded', last_counter: -1, created_at: 0, updated_at: 0 };
+        }
         if (/^SELECT value FROM settings WHERE key = 'site_options'$/.test(text)) {
           return { value: JSON.stringify(siteOptions) };
         }

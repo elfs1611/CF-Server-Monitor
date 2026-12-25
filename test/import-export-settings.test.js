@@ -68,9 +68,24 @@ const SERVERS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS servers (
   timestamp INTEGER DEFAULT 0
 )`;
 
+// 种子已绑定 MFA，full token 才能通过后台 gate。
+async function seedBoundMfa(database) {
+  await database.prepare(`CREATE TABLE IF NOT EXISTS mfa_credentials (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    secret_enc TEXT NOT NULL,
+    last_counter INTEGER NOT NULL DEFAULT -1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`).run();
+  await database.prepare(
+    "INSERT OR IGNORE INTO mfa_credentials (id, secret_enc, last_counter, created_at, updated_at) VALUES (1, 'seeded', -1, 0, 0)"
+  ).run();
+}
+
 async function createSchema(database) {
   await database.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)').run();
   await database.prepare(SERVERS_TABLE_SQL).run();
+  await seedBoundMfa(database);
 }
 
 await createSchema(db);
@@ -275,6 +290,7 @@ test('settings.site 不是对象时不会 500', async () => {
 test('只导入设置时不需要 servers 表', async () => {
   const onlyDb = await miniflare.getD1Database('SETTINGS_ONLY');
   await onlyDb.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)').run();
+  await seedBoundMfa(onlyDb);
   await onlyDb.prepare('DELETE FROM settings').run();
   await onlyDb.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
     .bind('site_options', JSON.stringify({ jwt_secret: JWT_SECRET, is_public: 'true' })).run();

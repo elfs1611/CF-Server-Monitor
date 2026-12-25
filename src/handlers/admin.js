@@ -1,4 +1,4 @@
-import { buildAuthCookie, buildClearAuthCookie, buildUaCookie, buildClearUaCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken, hasAppPasswordAccess } from '../middleware/auth.js';
+import { buildClearAuthCookie, buildClearMfaPendingCookie, buildClearUaCookie, getAuthPayload, simpleAuthResponse, validateCredentials, hasAppPasswordAccess } from '../middleware/auth.js';
 import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, clearServersListCache } from '../utils/cache.js';
 import { clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
@@ -15,6 +15,8 @@ import { scheduleAgentConfigChanged, scheduleAgentReportModeChanged } from '../u
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../utils/serverBilling.js';
 import { THEME_PREVIEW_AUTH_TTL_SECONDS } from '../utils/config.js';
 import { handlePasskeyAction } from './passkey.js';
+import { handleTerminalAction } from './terminal.js';
+import { MFA_ACTIONS, buildMfaLoginResponse, checkAdminMfaGate, handleMfaAction, revokeMfaPendingTicket } from '../services/mfa.js';
 
 const PING_NODE_FIELDS = ['custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 const THEME_PREVIEW_AUTH_COOKIE = 'cfsm_theme_preview_auth';
@@ -524,27 +526,22 @@ async function handleLoginAction({ request, env, sys, data }) {
   }
 
   try {
-    const token = await generateToken(env, sys);
-    return createSuccessResponseWithCookies({
-      success: true,
-      token: token,
-      message: 'loginSuccessful'
-    }, [
-      buildAuthCookie(request, token),
-      buildUaCookie(request, sys?.ua)
-    ]);
+    // MFA 分流：已绑定只发待验证票据，未绑定发 enroll 受限会话强制绑定。
+    return await buildMfaLoginResponse({ request, env, sys });
   } catch (e) {
     return createErrorResponse(e);
   }
 }
 
-function handleLogoutAction({ request }) {
+async function handleLogoutAction({ request, env }) {
+  await revokeMfaPendingTicket(request, env);
   return createSuccessResponseWithCookies({
     success: true
   }, [
     buildClearAuthCookie(request),
     buildClearUaCookie(request),
-    buildClearThemePreviewAuthCookie(request)
+    buildClearThemePreviewAuthCookie(request),
+    buildClearMfaPendingCookie(request)
   ]);
 }
 
@@ -560,6 +557,8 @@ const PUBLIC_ADMIN_ACTION_HANDLERS = {
   login: handleLoginAction,
   passkey_login_options: handlePasskeyAction,
   passkey_login_verify: handlePasskeyAction,
+  // 靠 cfsm_mfa_pending 票据 cookie 验证，不需要 auth token。
+  mfa_verify: handleMfaAction,
   logout: handleLogoutAction,
   clear_theme_preview_auth: handleClearThemePreviewAuthAction
 };
@@ -776,6 +775,10 @@ const AUTHENTICATED_ADMIN_ACTION_HANDLERS = {
   start_theme_preview: handleStartThemePreviewAction,
   save_theme_options: handleSaveThemeOptionsAction,
   list: handleListAction,
+  // SSH 配置读写在 MFA gate 之后：写凭据的 action 与其他后台 API 同等受强制 MFA 约束。
+  ssh_config_get: handleTerminalAction,
+  ssh_config_save: handleTerminalAction,
+  ssh_config_delete: handleTerminalAction,
   d1_usage: handleD1UsageAction,
   send_test_notification: handleSendTestNotificationAction
 };
@@ -863,11 +866,23 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
 
     const publicActionHandler = PUBLIC_ADMIN_ACTION_HANDLERS[data.action];
     if (publicActionHandler) {
-      return publicActionHandler({ request, env, sys, data, loadFullSettings, ctx });
+      return publicActionHandler({ request, env, sys, data, loadFullSettings, ctx, payload: null });
     }
 
-    if (!await checkAuth(request, env, sys)) {
+    const payload = await getAuthPayload(request, env, sys);
+    if (!payload) {
       return simpleAuthResponse();
+    }
+
+    // MFA 绑定/管理 action 自带 scope 校验（enroll 会话只能走这里 + logout）。
+    if (MFA_ACTIONS.has(data.action)) {
+      return handleMfaAction({ request, env, sys, data, payload });
+    }
+
+    // 其余后台 API：enroll 会话、未绑定、旧 token（mfa!==true）一律拦截。
+    const gateResponse = await checkAdminMfaGate(request, env, sys, payload);
+    if (gateResponse) {
+      return gateResponse;
     }
 
     const authenticatedActionHandler = AUTHENTICATED_ADMIN_ACTION_HANDLERS[data.action];

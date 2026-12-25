@@ -36,3 +36,17 @@ new_sqlite_classes = ["MetricsBroadcaster"]
 [dev]
 port = 8787
 local_protocol = "https"
+
+# Durable Objects：SSH Web Terminal 会话（每会话一个实例）
+# 需要 Worker secret ENCRYPTION_KEY（AES-GCM 加密 SSH 凭据），例如：
+#   openssl rand -base64 32 | wrangler secret put ENCRYPTION_KEY
+# compatibility_date 保持 2024-12-01 即可：cloudflare:sockets 与
+# WebCrypto X25519/Ed25519 在该日期已可用；ML-KEM768/复合主机密钥
+# 由代码特性探测，不支持时自动不宣告。
+[[durable_objects.bindings]]
+name = "SSH_SESSION"
+class_name = "SshSession"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["SshSession"]

@@ -68,8 +68,9 @@ function createDashboardDb(servers) {
   return { prepare, batch: async () => [] };
 }
 
-// 保存设置只需要 site_options 的读改写。
-function createSettingsDb() {
+// 保存设置只需要 site_options 的读改写。mfaBound 时种子一行已绑定 MFA，
+// 让 full token 通过后台 gate（登录测试保持未绑定，走 enroll 分流）。
+function createSettingsDb({ mfaBound = false } = {}) {
   const writes = [];
   const siteOptions = {};
 
@@ -84,6 +85,9 @@ function createSettingsDb() {
       async first() {
         if (/^SELECT value FROM settings WHERE key = 'site_options'$/.test(text)) {
           return { value: JSON.stringify(siteOptions) };
+        }
+        if (mfaBound && /FROM mfa_credentials/.test(text)) {
+          return { id: 1, secret_enc: 'seeded', last_counter: -1, created_at: 0, updated_at: 0 };
         }
         return null;
       },
@@ -208,7 +212,7 @@ test('公开站点：带 App 口令时列表包含隐藏服务器，无口令时
 
 test('save_settings 会校验并落库 app_password，非法长度直接拒绝', async () => {
   clearSiteSettingsCache();
-  const db = createSettingsDb();
+  const db = createSettingsDb({ mfaBound: true });
   const env = { API_SECRET: 'secret', DB: db };
   const sys = { password: 'hashed', jwt_secret: 'x'.repeat(32) };
   const token = await generateToken(env, sys);
@@ -263,7 +267,7 @@ test('全局 Turnstile 对 App 口令放行，登录处也可由 App 口令绕�
 
 test('登录时携带正确 App 口令可绕过 Turnstile，但凭据仍须正确', async () => {
   resetCaches();
-  const env = { API_SECRET: 'secret' };
+  const env = { API_SECRET: 'secret', DB: createSettingsDb() };
   const sys = {
     turnstile_enabled: 'true',
     turnstile_login_enabled: 'true',

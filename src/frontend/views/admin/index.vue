@@ -1,7 +1,16 @@
 <template>
   <div>
+    <MfaGate
+      v-if="mfaGateMode"
+      :trans="trans"
+      :mode="mfaGateMode"
+      :api-index="selectedApiIndex"
+      @done="handleMfaDone"
+      @logout="logout"
+    />
+
     <AdminLogin
-      v-if="!isLoggedIn"
+      v-else-if="!isLoggedIn"
       :trans="trans"
       :is-multiple-mode="isMultipleMode"
       :api-bases="apiBases"
@@ -136,6 +145,7 @@
           @copy-cmd="copyCmd"
           @edit="openEditModal"
           @delete="openDeleteModal"
+          @terminal="terminalServer = $event"
         />
 
         <SettingsPanel
@@ -162,6 +172,7 @@
           @send-test-notification="sendTestNotification"
           @query-d1-usage="queryD1Usage"
           @alert-message="alertMessage = $event"
+          @mfa-unbound="handleMfaUnbound"
         />
 
         <DatabasePanel
@@ -198,6 +209,14 @@
         @save="saveEdit"
         @close="closeEditModal"
         @toggle-auto-update="handleAutoUpdateToggle"
+      />
+
+      <SshTerminalModal
+        v-if="terminalServer"
+        :trans="trans"
+        :server="terminalServer"
+        :api-index="selectedApiIndex"
+        @close="terminalServer = null"
       />
 
       <BatchEditServersModal
@@ -610,13 +629,15 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
+import { ref, computed, onMounted, onScopeDispose, watch, nextTick, inject, defineAsyncComponent } from 'vue'
 import { startAuthentication, WebAuthnAbortService } from '@simplewebauthn/browser'
 import { useRoute, useRouter } from 'vue-router'
 import TerminalHeader from '../../components/TerminalHeader.vue'
 import Footer from '../../components/Footer.vue'
 import HelpTooltip from '../../components/HelpTooltip.vue'
 import AdminLogin from './components/AdminLogin.vue'
+import MfaGate from './components/MfaGate.vue'
+const SshTerminalModal = defineAsyncComponent(() => import('./components/SshTerminalModal.vue'))
 import ServerTable from './components/ServerTable.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import DatabasePanel from './components/DatabasePanel.vue'
@@ -965,6 +986,8 @@ const syncApiIndexQuery = () => {
 const adminApiForSite = (data) => adminApi(data, selectedApiIndex.value)
 
 const isLoggedIn = ref(false)
+const mfaGateMode = ref('') // '' | 'enroll' | 'verify'
+const terminalServer = ref(null)
 const loginForm = ref({ username: '', password: '' })
 const loginError = ref('')
 const loginLoading = ref(false)
@@ -1327,6 +1350,31 @@ const copyServerSpec = async ({ key, text } = {}) => {
   }
 }
 
+const handleMfaDone = async () => {
+  mfaGateMode.value = ''
+  await completeLogin()
+}
+
+const handleMfaUnbound = () => {
+  isLoggedIn.value = false
+  mfaGateMode.value = 'enroll'
+}
+
+// 登录响应分流：已绑定 MFA -> 待验证；未绑定 -> 强制绑定；否则完整登录。
+// 返回 true 表示已进入 MFA 流程，调用方不要再 completeLogin。
+const routeLoginResult = (data) => {
+  if (data?.mfa_required) {
+    mfaGateMode.value = 'verify'
+    return true
+  }
+  if (data?.mfa_enrollment_required) {
+    if (data.token) localStorage.setItem(STORAGE.JWT_TOKEN, data.token)
+    mfaGateMode.value = 'enroll'
+    return true
+  }
+  return false
+}
+
 const completeLogin = async () => {
   loginForm.value.password = ''
   isLoggedIn.value = true
@@ -1356,7 +1404,8 @@ const handleLogin = async () => {
 
   const result = await login(loginForm.value.username, loginForm.value.password, turnstileToken.value, selectedApiIndex.value)
   if (!result.error) {
-    await completeLogin()
+    loginForm.value.password = ''
+    if (!routeLoginResult(result.data)) await completeLogin()
   } else {
     loginError.value = result.status === 403 ? 'Please complete the verification' : trans.value.errorInvalidUsername
     loginForm.value.password = ''
@@ -1400,9 +1449,9 @@ const handlePasskeyLogin = async () => {
       action: 'passkey_login_verify', challengeId: prepared.challengeId, credential
     }, apiIndex, { autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
     if (context !== passkeyLoginContext) return
-    if (result.error || !result.data?.token) throw new Error(result.error || 'authentication')
-    localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
-    await completeLogin()
+    if (result.error || (!result.data?.token && !result.data?.mfa_required)) throw new Error(result.error || 'authentication')
+    if (result.data.token) localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
+    if (!routeLoginResult(result.data)) await completeLogin()
   } catch (error) {
     if (context !== passkeyLoginContext) return
     loginError.value = error?.message === 'passkeyRateLimited' ? trans.value.passkeyRateLimited : trans.value.passkeyFailed
@@ -1422,6 +1471,8 @@ const logout = async () => {
   } catch (_) {
   }
   apiLogout()
+  mfaGateMode.value = ''
+  terminalServer.value = null
   isLoggedIn.value = false
   latestAgentVersion.value = ''
   clearTurnstile()
@@ -1437,6 +1488,18 @@ const checkLoginStatus = () => {
 const initAdmin = async () => {
   const hasCreds = checkLoginStatus()
   if (hasCreds) {
+    try {
+      const status = await http.postByIndex('/admin/api', { action: 'mfa_status' }, selectedApiIndex.value, { autoRedirect: false })
+      if (status.data?.enrollment_required) {
+        mfaGateMode.value = 'enroll'
+        return
+      }
+      if (status.error && String(status.data?.error || status.error).includes('mfaVerificationRequired')) {
+        apiLogout()
+        await loadTurnstileConfig()
+        return
+      }
+    } catch (_) { /* 状态查询失败时按原流程进入，后台 API 仍有 gate 兜底 */ }
     isLoggedIn.value = true
     syncApiIndexQuery()
     const savedTurnstileToken = localStorage.getItem(STORAGE.TURNSTILE_TOKEN)

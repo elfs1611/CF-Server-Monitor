@@ -145,6 +145,16 @@ function makeSortOrderDb() {
     calls,
     batches,
     prepare(sql) {
+      // MFA gate 的绑定查询：种子一行已绑定记录，不计入 save_order 的 DB 调用断言。
+      if (/FROM mfa_credentials/.test(sql)) {
+        const statement = {
+          bind() { return statement; },
+          async first() {
+            return { id: 1, secret_enc: 'seeded', last_counter: -1, created_at: 0, updated_at: 0 };
+          }
+        };
+        return statement;
+      }
       calls.push({ type: 'prepare', sql });
       return {
         sql,
@@ -227,6 +237,15 @@ const miniflare = new Miniflare({
 try {
   const d1 = await miniflare.getD1Database('DB');
   await d1.prepare('CREATE TABLE servers (id TEXT PRIMARY KEY, sort_order INTEGER)').run();
+  // 种子已绑定 MFA，full token 才能通过后台 gate。
+  await d1.prepare(`CREATE TABLE IF NOT EXISTS mfa_credentials (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    secret_enc TEXT NOT NULL,
+    last_counter INTEGER NOT NULL DEFAULT -1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`).run();
+  await d1.prepare("INSERT OR IGNORE INTO mfa_credentials (id, secret_enc, last_counter, created_at, updated_at) VALUES (1, 'seeded', -1, 0, 0)").run();
   await d1.prepare('INSERT INTO servers (id, sort_order) VALUES (?, 0), (?, 1)').bind(firstServerId, secondServerId).run();
 
   const rejectedReorder = await handleAdminAPI(

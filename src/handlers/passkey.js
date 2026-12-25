@@ -5,13 +5,11 @@ import {
   verifyAuthenticationResponse
 } from '@simplewebauthn/server';
 import {
-  buildAuthCookie,
-  buildUaCookie,
-  generateToken,
   getAuthenticatedToken,
   validateCredentials,
   hasAppPasswordAccess
 } from '../middleware/auth.js';
+import { buildMfaLoginResponse } from '../services/mfa.js';
 import { verifyTurnstileToken } from '../utils/common.js';
 import { createSuccessResponse, createBadRequestResponse, createErrorResponse, AppError } from '../utils/errors.js';
 
@@ -180,14 +178,6 @@ async function credentialDescriptors(db, rpID) {
   return credentialDescriptorsFromResult(await credentialDescriptorsQuery(db, rpID).all());
 }
 
-function loginResponse(request, sys, token) {
-  const headers = new Headers({ 'Content-Type': 'application/json' });
-  headers.append('Set-Cookie', buildAuthCookie(request, token));
-  const ua = buildUaCookie(request, sys?.ua);
-  if (ua) headers.append('Set-Cookie', ua);
-  return new Response(JSON.stringify({ success: true, token, message: 'loginSuccessful' }), { headers });
-}
-
 async function dispatchPasskeyAction({ request, env, sys, data }) {
   const trusted = passkeyOrigin(request);
   if (!trusted) return createBadRequestResponse('passkeyOriginInvalid');
@@ -272,7 +262,8 @@ async function dispatchPasskeyAction({ request, env, sys, data }) {
       WHERE id = ? AND rp_id = ? AND counter = ?
     `).bind(counter, Date.now(), row.id, rpID, row.counter).run();
     if (!updated.meta?.changes) return createBadRequestResponse('passkeyVerificationFailed');
-    return loginResponse(request, sys, await generateToken(env, sys));
+    // Passkey 第一步成功后与密码登录走同一 MFA 分流。
+    return buildMfaLoginResponse({ request, env, sys });
   }
 
   if (data.action === 'passkey_list') {

@@ -6,6 +6,8 @@ import { serveFrontend } from './handlers/frontend.js';
 import { handleUpdate, handleWebSocketUpgrade, handleUpdateWebSocketUpgrade } from './handlers/update.js';
 import { handleServerAPI, handleServersAPI } from './handlers/dashboard.js';
 import { handleTheme } from './handlers/theme.js';
+import { handleTerminalWebSocket } from './handlers/terminal.js';
+import { requireMfaGate } from './services/mfa.js';
 import { isValidThemeOptions, loadSettings, loadSiteSettings, loadAppearanceOptions, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, saveThemeOptions, setDebug, debug } from './utils/settings.js';
 import { omitNullLossProbeFields } from './handlers/dashboard.js';
 import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from './middleware/auth.js';
@@ -26,8 +28,10 @@ import {
 // 显式 import + extends，确保 wrangler 静态分析器能在入口文件直接识别此 DO 类
 import { MetricsBroadcaster as _MetricsBroadcaster }
   from './durable/MetricsBroadcaster.js';
+import { SshSession as _SshSession } from './durable/SshSession.js';
 
 export class MetricsBroadcaster extends _MetricsBroadcaster {}
+export class SshSession extends _SshSession {}
 
 function cleanThemeAssetResponse(response) {
   const headers = new Headers(response.headers);
@@ -225,6 +229,7 @@ export default {
     const bypassTurnstilePaths = [
       '/admin/api',
       '/api/ws',
+      '/api/terminal/ws',
     ];
 
     const isApiRequest = path.startsWith('/api/') || path.startsWith('/admin/api');
@@ -369,7 +374,7 @@ export default {
       }},
       { method: 'POST', path: '/api/theme_options', handler: async () => {
         await ensureSiteSettings();
-        if (!await checkAuth(request, env, sys)) {
+        if (!(await requireMfaGate(request, env, sys)).ok) {
           return simpleAuthResponse();
         }
 
@@ -402,6 +407,10 @@ export default {
         return handleServersAPI(request, env, sys);
       }},
       { method: 'GET', path: '/api/ws', handler: async () => handleWebSocketUpgrade(request, env) },
+      { method: 'GET', path: '/api/terminal/ws', handler: async () => {
+        await ensureSiteSettings();
+        return handleTerminalWebSocket(request, env, sys);
+      }},
 
       { method: 'GET', path: '/api/history/all', handler: async () => {
         await ensureSiteSettings();
@@ -417,7 +426,7 @@ export default {
       }},
       { method: 'POST', path: '/updateDatabase', handler: async () => {
         await ensureSiteSettings();
-        if (!await checkAuth(request, env, sys)) {
+        if (!(await requireMfaGate(request, env, sys)).ok) {
           return simpleAuthResponse();
         }
         const result = await updateDatabase(env.DB);
@@ -425,7 +434,7 @@ export default {
       }},
       { method: 'POST', path: '/clearHistory', handler: async () => {
         await ensureSiteSettings();
-        if (!await checkAuth(request, env, sys)) {
+        if (!(await requireMfaGate(request, env, sys)).ok) {
           return simpleAuthResponse();
         }
         const result = await clearHistory(env.DB);
